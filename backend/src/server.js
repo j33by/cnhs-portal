@@ -3,8 +3,8 @@ const { createClient } = require('@supabase/supabase-js');
 const { nextId } = require('./services/ids');
 const { ingestLogs, ingestPunches, closeDay, relinkPunches, processClosures } = require('./services/attendance');
 const { applyDueCancellations } = require('./services/noclass');
-const { parseEmployeeForm, parseAllReport} = require('./services/biometric');
-const { prepare: prepareDevice, autoLinkByName, cleanName } = require('./services/deviceSync');
+const { parseEmployeeForm, parseAllReport, parseUserInfo } = require('./services/biometric');
+const { prepare: prepareDevice, autoLinkByName, cleanName, findDuplicates, compare: compareDevice } = require('./services/deviceSync');
 const { buildEmployeeForm } = require('./services/xlsWriter');
 const { notify } = require('./services/notify');
 const mountClasses = require('./routes/classes');
@@ -224,19 +224,29 @@ mountRoom(app, { sb, wrap, bad, up });                                          
 mountClasses(app, { sb, wrap, bad, teacherOnly, curYear });   // class record, subject + homeroom attendance, grades
 
 // ============ USB / biometric sync (called by the Windows app) ============
-app.post('/api/usb/ingest', teacherOnly, up.fields([{ name: 'logs', maxCount: 1 }, { name: 'employee', maxCount: 1 }, { name: 'report', maxCount: 1 }]), wrap(async (q, r) => {
+app.post('/api/usb/ingest', teacherOnly, up.fields([{ name: 'logs', maxCount: 1 }, { name: 'employee', maxCount: 1 }, { name: 'report', maxCount: 1 }, { name: 'dat', maxCount: 1 }]), wrap(async (q, r) => {
   const out = {};
   if (q.files?.report) { const rep = parseAllReport(q.files.report[0].buffer);       // "All Report.xls" from the terminal
     if (rep.people.length) await sb.from('device_people').upsert(rep.people.map(p => ({ biometric_id: p.biometric_id, ...(p.name ? { name: p.name } : {}), last_seen: new Date().toISOString() })), { onConflict: 'biometric_id' });
     out.attendance = await ingestPunches(sb, rep.punches); out.report_people = rep.people.length; }
   if (q.files?.logs) out.attendance = await ingestLogs(sb, q.files.logs[0].buffer.toString('utf8'));
-  if (q.files?.employee) { let ppl = parseEmployeeForm(q.files.employee[0].buffer);
-    // the stick holds the form this app wrote earlier: people that are already our students (same ID and name) are not "found on the terminal"
+  if (q.files?.dat) {                                                         // 001_UserInfo.dat: which IDs hold a fingerprint (those IDs can never be given to another person)
+    const users = parseUserInfo(q.files.dat[0].buffer), now = new Date().toISOString();
+    if (users.length) await sb.from('device_people').upsert(users.map(u => ({ biometric_id: u.biometric_id, name: u.name, has_fingerprint: u.has_fingerprint, on_device: true, last_seen: now })), { onConflict: 'biometric_id' });
+    out.dat_people = users.length; out.dat_fingerprints = users.filter(u => u.has_fingerprint).length; }
+  if (q.files?.employee) { const all = parseEmployeeForm(q.files.employee[0].buffer), now = new Date().toISOString();
+    // The terminal's own export is a FULL snapshot: everything in it is on the terminal (name + department as the terminal has them),
+    // everything we knew about that is not in it any more is not on the terminal.
+    if (all.length) {
+      await sb.from('device_people').upsert(all.map(p => ({ biometric_id: p.biometric_id, name: p.name, dept_no: p.dept_no, on_device: true, last_seen: now })), { onConflict: 'biometric_id' });
+      const { data: known } = await sb.from('device_people').select('biometric_id').eq('on_device', true);
+      const here = new Set(all.map(p => p.biometric_id)), gone = (known || []).map(k => k.biometric_id).filter(id => !here.has(id));
+      if (gone.length) await sb.from('device_people').update({ on_device: false }).in('biometric_id', gone); }
     const { data: mine } = await sb.from('students').select('biometric_id,first_name,last_name').not('biometric_id', 'is', null);
     const own = new Map((mine || []).map(s => [s.biometric_id, cleanName(`${s.first_name} ${s.last_name}`)]));
-    ppl = ppl.filter(p => own.get(p.biometric_id) !== cleanName(p.name));
-    if (ppl.length) await sb.from('device_people').upsert(ppl.map(p => ({ biometric_id: p.biometric_id, name: p.name, dept_no: p.dept_no, last_seen: new Date().toISOString() })), { onConflict: 'biometric_id' });
-    out.device_people = ppl.length; out.linked = (await autoLinkByName(sb)).linked; }
+    out.device_people = all.filter(p => own.get(p.biometric_id) !== cleanName(p.name)).length;
+    const prep = await prepareDevice(sb);                                     // terminal is the truth: conflicting IDs are released, then name matching, then free IDs
+    out.linked = prep.linked; out.detached = prep.detached; out.renamed = prep.renamed; }
   r.json(out); }));
 // Attach a device ID that already exists on the terminal to a student or teacher (or detach it)
 app.post('/api/device/link', teacherOnly, wrap(async (q, r) => {
@@ -256,7 +266,16 @@ app.delete('/api/parent/links/:student_id', wrap(async (q, r) => {
   const { data, error } = await sb.from('parent_links').delete().eq('parent_id', q.user.id).eq('student_id', q.params.student_id).select('id');
   if (error) throw error; if (!data?.length) throw bad('That child is not in your list', 404); r.json({ ok: true });
 }));
-app.get('/api/usb/state', teacherOnly, wrap(async (_q, r) => r.json((await sb.from('usb_sync_state').select('*').eq('id', 1).single()).data)));
+// The single USB status row (id = 1). If it is missing (tables emptied / re-created) it is put back on the spot, marked as
+// "needs rewriting", so a sync can never fail because of it and the next plug-in writes every student again.
+const usbState = async () => {
+  const { data } = await sb.from('usb_sync_state').select('*').eq('id', 1).maybeSingle();
+  if (data) return data;
+  const { data: made, error } = await sb.from('usb_sync_state').upsert({ id: 1, dirty: true, version: 1 }, { onConflict: 'id' }).select().single();
+  if (error) throw error; return made;
+};
+usbState().catch(e => console.error('usb_sync_state:', e.message));
+app.get('/api/usb/state', teacherOnly, wrap(async (_q, r) => r.json(await usbState())));
 app.get('/api/usb/employee-form', teacherOnly, wrap(async (_q, r) => {
   const prep = await prepareDevice(sb);                                    // link terminal people to students by name, give every other student a device ID
   const [{ data: st }, { data: se }, { data: sc }] = await Promise.all([
@@ -264,14 +283,20 @@ app.get('/api/usb/employee-form', teacherOnly, wrap(async (_q, r) => {
     sb.from('sections').select('name,grade_level,biometric_dept_no'),
     sb.from('schedules').select('day_of_week,start_time,end_time,sections(biometric_dept_no)')]);
   const { data: dev } = await sb.from('device_people').select('*');
-  const linked = new Set(st.map(x => x.biometric_id));
-  const people = [...(dev || []).filter(d => !linked.has(d.biometric_id)).map(d => ({ biometric_id: d.biometric_id, name: cleanName(d.name || ''), dept_no: d.dept_no })),
-    ...st.map(s => ({ biometric_id: s.biometric_id, name: cleanName(`${s.first_name} ${s.last_name}`) || 'Student', dept_no: s.sections?.biometric_dept_no || null })),
+  if (!st || !se || !sc) throw bad('Could not read the student list from the database. Try again in a moment.', 503);
+  const linked = new Set(st.map(x => x.biometric_id)); const devById = new Map((dev || []).map(d => [d.biometric_id, d]));
+  const people = [...(dev || []).filter(d => d.on_device !== false && !linked.has(d.biometric_id)).map(d => ({ biometric_id: d.biometric_id, name: cleanName(d.name || ''), dept_no: d.dept_no })),
+    ...st.map(s => { const keep = prep.protectedIds.includes(s.biometric_id) && devById.get(s.biometric_id);           // punches + fingerprint under this ID: the terminal's person stays as it is
+      return keep ? { biometric_id: s.biometric_id, name: cleanName(keep.name || ''), dept_no: keep.dept_no }
+        : { biometric_id: s.biometric_id, name: cleanName(`${s.first_name} ${s.last_name}`) || 'Student', dept_no: s.sections?.biometric_dept_no || null }; }),
     ].sort((a, b) => a.biometric_id - b.biometric_id);
   const { buffer, shifts } = buildEmployeeForm({ people, sections: se.filter(s => s.biometric_dept_no).map(s => ({ dept_no: s.biometric_dept_no, name: `${s.grade_level}${s.name}` })),
     slots: sc.filter(s => s.sections).map(s => ({ dept_no: s.sections.biometric_dept_no, day_of_week: s.day_of_week, start: s.start_time.slice(0, 5), end: s.end_time.slice(0, 5) })), start: new Date() });
-  const { data: stt } = await sb.from('usb_sync_state').select('version').eq('id', 1).single();
-  r.set({ 'Content-Type': 'application/vnd.ms-excel', 'X-Sync-Version': String(stt.version), 'X-Shifts-Used': String(shifts.length), 'X-Students': String(st.length), 'X-People': String(people.length), 'X-Linked': String(prep.linked), 'X-Assigned': String(prep.assigned) }).send(buffer); }));
+  const stt = await usbState();
+  const dupes = findDuplicates(st), diff = compareDevice({ students: st, dev: dev || [] });
+  r.set({ 'X-Detached': String(prep.detached), 'X-Renamed': String(prep.renamed), 'X-Duplicates': String(dupes.length), 'X-Duplicate-Names': encodeURIComponent(dupes.map(g => `${g[0].first_name} ${g[0].last_name}`).slice(0, 5).join('; ')),
+    'X-Terminal-Only': String(diff.terminalOnly.length) });
+  r.set({ 'Content-Type': 'application/vnd.ms-excel', 'X-Sync-Version': String(stt.version ?? 0), 'X-Shifts-Used': String(shifts.length), 'X-Students': String(st.length), 'X-People': String(people.length), 'X-Linked': String(prep.linked), 'X-Assigned': String(prep.assigned) }).send(buffer); }));
 app.post('/api/usb/written', teacherOnly, wrap(async (q, r) => { await sb.from('usb_sync_state').update({ dirty: false }).eq('id', 1).lte('version', q.body.version); r.json({ ok: true }); }));
 app.post('/api/attendance/close-day', teacherOnly, wrap(async (q, r) => r.json(await closeDay(sb, q.body.date || new Date(Date.now() + 8 * 36e5).toISOString().slice(0, 10)))));
 
