@@ -6,6 +6,14 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const NDAYS = 31;                                  // schedule window of the terminal's template: columns E..AI (merged date cell E6:AI6)
 const WEEK = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+// The terminal's own file has TRUE blank cells (BLANK records) wherever nothing is filled in. SheetJS writes '' as an empty-TEXT cell,
+// and the terminal reads an empty-text schedule cell as an invalid shift number -> "upload failed". So: no '' cells, blanks instead.
+function trueBlanks(ws, rows, cols) {
+  for (const a of Object.keys(ws)) { if (a[0] !== '!' && ws[a].t === 's' && ws[a].v === '') delete ws[a]; }
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) { const a = XLSX.utils.encode_cell({ r, c }); if (!ws[a]) ws[a] = { t: 'z' }; }
+  ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows - 1, c: cols - 1 } });
+}
+
 const ascii = (s, n) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9 ._-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n).trim();
 
 // people: [{biometric_id,name,dept_no}]  sections: [{dept_no,name}]  slots: [{dept_no,day_of_week,start,end}]
@@ -36,7 +44,7 @@ function buildEmployeeForm({ people, sections, slots, company = 'cnhs', start = 
     const dept = Math.min(16, Math.max(1, Math.trunc(+p.dept_no) || 1));
     A.push([id, ascii(p.name, 24) || 'Student ' + id, dept, 0, ...blank(NDAYS)]);        // schedule comes from the department (Schedule mode 0)
   }
-  const wsA = XLSX.utils.aoa_to_sheet(A);
+  const wsA = XLSX.utils.aoa_to_sheet(A); trueBlanks(wsA, A.length, 4 + NDAYS);
   wsA['!merges'] = ['A1:AI1', 'A2:AI2', 'A3:AI3', 'A4:AI4', 'A5:AI5', 'A6:D6', 'E6:AI6', 'A7:A8', 'B7:B8', 'C7:C8', 'D7:D8'].map(r => XLSX.utils.decode_range(r));
   wsA['!cols'] = [{ wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 8 }, ...Array(NDAYS).fill({ wch: 3.75 })];
 
@@ -59,13 +67,13 @@ function buildEmployeeForm({ people, sections, slots, company = 'cnhs', start = 
     ['1. Please modify the attendance information in the white area  strictly according to the format of attendance sheet;', ...blank(15)],
     ['2. Please set a department name based on the actual situation of the company;', ...blank(15)],
     ['3. The passwords of all sheets are listed on this worksheet->upload a password to protect the worksheet;', ...blank(15)]);
-  const wsB = XLSX.utils.aoa_to_sheet(B);
+  const wsB = XLSX.utils.aoa_to_sheet(B); trueBlanks(wsB, B.length, 16);
   wsB['!merges'] = ['A1:P1', 'A2:C2', 'D2:P2', 'B3:C3', 'D3:E3', 'F3:G3', 'H3:I3', 'J3:P3', 'A15:G16', 'A17:F17', 'A18:F18', 'A19:F19', 'A20:F20', 'A21:P21', 'A22:P22', 'A23:P23', 'A24:P24'].map(r => XLSX.utils.decode_range(r));
   wsB['!cols'] = [...Array(8).fill({ wch: 8.4 }), { wch: 20.7 }, ...Array(7).fill({ wch: 3.75 })];
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, wsA, 'Employee Form');
   XLSX.utils.book_append_sheet(wb, wsB, 'Attendance Rules Form');
-  return { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'biff8' }), shifts };
+  return { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'biff8', sheetStubs: true }), shifts };
 }
 module.exports = { buildEmployeeForm };
