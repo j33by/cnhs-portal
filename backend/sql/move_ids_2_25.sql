@@ -31,7 +31,7 @@ begin
 
   select string_agg(m.old_id || ' ' || m.name, ', ') into bad from _m m
    where not exists (select 1 from students s where s.biometric_id = m.old_id
-     and lower(trim(left(regexp_replace(trim(s.first_name || ' ' || s.last_name), '\s+', ' ', 'g'), 24))) = lower(m.name));
+     and lower(trim(left(regexp_replace(trim(translate(s.first_name || ' ' || s.last_name, U&'\00F1\00D1\00E1\00E9\00ED\00F3\00FA\00C1\00C9\00CD\00D3\00DA\0303\0301', 'nNaeiouAEIOU')), '\s+', ' ', 'g'), 24))) = lower(m.name));
   if bad is not null then raise exception 'Database does not match the file for: %', bad; end if;
 
   select string_agg(biometric_id::text, ', ') into bad from students where biometric_id in (select new_id from _m);
