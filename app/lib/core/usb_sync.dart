@@ -26,7 +26,8 @@ class UsbSync extends ChangeNotifier {
   String _letters = '';                                  // existing drive letters; the removable-drive query runs only when this changes
   Set<String> _removable = {};
   final Map<String, String> _seen = {};                  // file path -> "mtime|size" already uploaded
-  final Set<String> _backedUp = {};
+  List<int> _lastWritten = const [];                     // what we wrote to the stick last (so the terminal's own export is never mistaken for it)
+  static bool _sameBytes(List<int> a, List<int> b) { if (a.length != b.length) return false; for (var i = 0; i < a.length; i++) { if (a[i] != b[i]) return false; } return true; }
 
   static final logRe = RegExp(r'^attendance[ _]*logs.*\.txt$', caseSensitive: false);
   static final reportRe = RegExp(r'^all[ _]*report.*\.xls$', caseSensitive: false);   // the terminal's own attendance export
@@ -114,10 +115,15 @@ class UsbSync extends ChangeNotifier {
     state = UsbState.syncing; message = 'Syncing… please do not remove the USB'; detail = ''; notifyListeners();
     try {
       final notes = <String>[];
+      for (final f in _files(d).where((f) => datRe.hasMatch(p.basename(f.path)))) {   // 0) who has a fingerprint on the terminal (those IDs are never given to anybody else)
+        await _ingest({'dat': await f.readAsBytes()}, p.basename(f.path)); break;
+      }
       final form = _form(d);
       if (form != null) {                                // 1) who is already on the terminal -> matched to students by name
         final r = await _ingest({'employee': await form.readAsBytes()}, p.basename(form.path));
         final linked = r['linked'] ?? 0; if (linked > 0) notes.add('$linked terminal ${linked == 1 ? 'person' : 'people'} linked to students by name');
+        final detached = (r['detached'] as num?)?.toInt() ?? 0; if (detached > 0) notes.add('$detached student${detached == 1 ? '' : 's'} had a device ID that belongs to another person on the terminal → given a new ID');
+        final renamed = (r['renamed'] as num?)?.toInt() ?? 0; if (renamed > 0) notes.add('$renamed empty test ID${renamed == 1 ? '' : 's'} on the terminal will be renamed to the real student');
       }
       var files = 0, punches = 0, newPunches = 0;
       for (final f in _logs(d)) {                        // 2) all log files; duplicates are ignored by the server
@@ -158,11 +164,18 @@ class UsbSync extends ChangeNotifier {
       }
       final existing = _form(d);
       final target = existing?.path ?? p.join(d.path, defaultFormName);
-      if (existing != null && _backedUp.add(target)) {        // keep the terminal's original once per session
-        final bak = File('$target.bak'); if (!bak.existsSync()) { try { await existing.copy(bak.path); } catch (_) {} }
+      if (existing != null) {                                 // keep what the terminal gave us, unless it is exactly what we wrote last time
+        try {
+          final cur = await existing.readAsBytes();
+          if (!_sameBytes(cur, _lastWritten)) {
+            final t = DateTime.now(), st = '${t.year}${t.month.toString().padLeft(2, '0')}${t.day.toString().padLeft(2, '0')}-${t.hour.toString().padLeft(2, '0')}${t.minute.toString().padLeft(2, '0')}';
+            await existing.copy('${target.replaceAll(RegExp(r'\.xls$', caseSensitive: false), '')} terminal-$st.xls.bak');
+          }
+        } catch (_) {}
       }
       try { await File(target).writeAsBytes(r.bodyBytes, flush: true); }
       on FileSystemException catch (e) { throw ApiException('Could not write ${p.basename(target)} to ${d.path} (${e.osError?.message ?? e.message}). Is the stick locked or full?'); }
+      _lastWritten = r.bodyBytes;
       final back = await File(target).readAsBytes();      // read it back: the stick must hold exactly what we wrote
       if (back.length != r.bodyBytes.length || back.length < 1000) { throw ApiException('The file on the stick looks incomplete. Try again.'); }
       await _flushDrive(d);                                // push Windows' write cache to the stick so it can be pulled out safely
@@ -170,7 +183,9 @@ class UsbSync extends ChangeNotifier {
       final students = r.headers['x-students'] ?? '?', people = r.headers['x-people'] ?? '?', assigned = int.tryParse(r.headers['x-assigned'] ?? '0') ?? 0;
       lastSync = DateTime.now();
       final msg = '$students student${students == '1' ? '' : 's'} written to ${p.basename(target)} (${people == students ? 'all' : '$people people incl. others already on the terminal'})${assigned > 0 ? ' · $assigned new device ID${assigned == 1 ? '' : 's'} given' : ''}';
-      detail = detail.isEmpty ? msg : '$detail\n$msg';
+      final dup = int.tryParse(r.headers['x-duplicates'] ?? '0') ?? 0;
+      final warn = dup > 0 ? '\n⚠ $dup student name${dup == 1 ? '' : 's'} exist twice in the app (${Uri.decodeComponent(r.headers['x-duplicate-names'] ?? '')}) - each has its own device ID. Remove the extra one.' : '';
+      detail = detail.isEmpty ? '$msg$warn' : '$detail\n$msg$warn';
       if (state != UsbState.syncing) { message = 'Student list updated on ${d.path} · safe to remove the USB'; }
       notifyListeners();
       return msg;
