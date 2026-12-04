@@ -1,79 +1,197 @@
-// Rebuilds "Employee Form.xls" (the two sheets the terminal reads and uploads) from the database.
-// The layout, merged cells, rules block and notes copy the file the terminal itself exports (checked against a real export),
-// because the terminal refuses an upload whose sheets differ from its own template.
-const XLSX = require('xlsx');
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const NDAYS = 31;                                  // schedule window of the terminal's template: columns E..AI (merged date cell E6:AI6)
-const WEEK = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'api.dart';
+import 'messenger.dart';
 
-// The terminal's own file has TRUE blank cells (BLANK records) wherever nothing is filled in. SheetJS writes '' as an empty-TEXT cell,
-// and the terminal reads an empty-text schedule cell as an invalid shift number -> "upload failed". So: no '' cells, blanks instead.
-function trueBlanks(ws, rows, cols) {
-  for (const a of Object.keys(ws)) { if (a[0] !== '!' && ws[a].t === 's' && ws[a].v === '') delete ws[a]; }
-  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) { const a = XLSX.utils.encode_cell({ r, c }); if (!ws[a]) ws[a] = { t: 'z' }; }
-  ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows - 1, c: cols - 1 } });
-}
+enum UsbState { none, connected, syncing, error }
 
-const ascii = (s, n) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9 ._-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n).trim();
+/// Windows only. Watches the USB stick of the biometric terminal.
+///  - stick plugged in   -> terminal files are uploaded (people first, then punches) -> the server links terminal people to students by name,
+///                          stores punches, notifies students + parents -> "Employee Form.xls" on the stick is rewritten with ALL students
+///  - app data changed   -> new student / section / schedule -> "Employee Form.xls" is rewritten at once (stick plugged in) or on the next plug-in
+/// A stick is any removable drive (even a brand-new empty one) or any drive that already holds terminal files.
+/// File names are matched with OR without underscores ("Employee Form.xls", "Employee_Form.xls").
+class UsbSync extends ChangeNotifier {
+  UsbState state = UsbState.none;
+  String? drive; String message = 'Plug in the biometric USB';
+  String detail = '';                                    // what the last sync did (students written, punches, ...)
+  DateTime? lastSync;
+  Timer? _poll; RealtimeChannel? _chan; bool _busy = false, _writing = false;
+  int _ticks = 0; DateTime _retryAt = DateTime(2000);       // after an error, wait 30 s before trying again by itself
+  String _letters = '';                                  // existing drive letters; the removable-drive query runs only when this changes
+  Set<String> _removable = {};
+  final Map<String, String> _seen = {};                  // file path -> "mtime|size" already uploaded
+  List<int> _lastWritten = const [];                     // what we wrote to the stick last (so the terminal's own export is never mistaken for it)
+  static bool _sameBytes(List<int> a, List<int> b) { if (a.length != b.length) return false; for (var i = 0; i < a.length; i++) { if (a[i] != b[i]) return false; } return true; }
 
-// people: [{biometric_id,name,dept_no}]  sections: [{dept_no,name}]  slots: [{dept_no,day_of_week,start,end}]
-function buildEmployeeForm({ people, sections, slots, company = 'cnhs', start = new Date() }) {
-  // One "school day" shift per distinct first-start/last-end span (the terminal allows 10 shifts)
-  const span = new Map();                          // dept|day -> [min,max]
-  for (const s of slots) { const k = s.dept_no + '|' + s.day_of_week, v = span.get(k);
-    span.set(k, v ? [v[0] < s.start ? v[0] : s.start, v[1] > s.end ? v[1] : s.end] : [s.start, s.end]); }
-  const shifts = []; const shiftOf = ([a, b]) => { let i = shifts.findIndex(x => x[0] === a && x[1] === b);
-    if (i < 0) { if (shifts.length >= 10) return 0; shifts.push([a, b]); i = shifts.length - 1; } return i + 1; };
-  const deptWeek = {}; for (const [k, v] of span) { const [d, w] = k.split('|'); (deptWeek[d] ||= Array(7).fill(0))[+w] = shiftOf(v); }
+  static final logRe = RegExp(r'^attendance[ _]*logs.*\.txt$', caseSensitive: false);
+  static final reportRe = RegExp(r'^all[ _]*report.*\.xls$', caseSensitive: false);   // the terminal's own attendance export
+  static final formRe = RegExp(r'^employee[ _]*form.*\.xls$', caseSensitive: false);
+  static final datRe = RegExp(r'userinfo\.dat$', caseSensitive: false);
+  static const defaultFormName = 'Employee Form.xls';    // what the terminal's own export is called
 
-  const iso = d => d.toISOString().slice(0, 10);
-  const blank = n => Array(n).fill('');
-  const days = [...Array(NDAYS)].map((_, i) => new Date(start.getTime() + i * 864e5));
-
-  // ---- Sheet 1: Employee Form
-  const A = [['Employee Form'], ['Remark:'],
-    ['1.Upload employee information, please fill in the information under the * column;'],
-    ['2.Edit employee scheduling upload:1-10 Shifts,25-Leave,26-Business trips,Empty/0-Holidays;'],
-    ['3.Authority:0-Employee, 1-Admin;'],
-    ['Date(Example:2000-01-01)', '', '', '', iso(start)],
-    ['*ID', '*Name', '*Department(1-16)', '*Authority', ...days.map(d => d.getUTCDate())],
-    ['', '', '', '', ...days.map(d => WEEK[d.getUTCDay()])]];
-  const seen = new Set();
-  for (const p of people) {
-    const id = Math.trunc(+p.biometric_id); if (!(id >= 1) || seen.has(id)) continue; seen.add(id);
-    const dept = Math.min(16, Math.max(1, Math.trunc(+p.dept_no) || 1));
-    A.push([id, ascii(p.name, 24) || 'Student ' + id, dept, 0, ...blank(NDAYS)]);        // schedule comes from the department (Schedule mode 0)
+  void start() {
+    if (!Platform.isWindows) return;
+    _poll = Timer.periodic(const Duration(seconds: 3), (_) => _tick());
+    _chan = sb.channel('usb-dirty').onPostgresChanges(
+        event: PostgresChangeEvent.update, schema: 'public', table: 'usb_sync_state',
+        callback: (pl) { if (pl.newRecord['dirty'] == true) { _writeForm(); } }).subscribe();       // only when something changed (not for our own "written" update)
   }
-  const wsA = XLSX.utils.aoa_to_sheet(A); trueBlanks(wsA, A.length, 4 + NDAYS);
-  wsA['!merges'] = ['A1:AI1', 'A2:AI2', 'A3:AI3', 'A4:AI4', 'A5:AI5', 'A6:D6', 'E6:AI6', 'A7:A8', 'B7:B8', 'C7:C8', 'D7:D8'].map(r => XLSX.utils.decode_range(r));
-  wsA['!cols'] = [{ wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 8 }, ...Array(NDAYS).fill({ wch: 3.75 })];
+  @override
+  void dispose() { _poll?.cancel(); _chan?.unsubscribe(); super.dispose(); }
 
-  // ---- Sheet 2: Attendance Rules Form
-  const B = [['Attendance Rules Form'], ['Company', '', '', ascii(company, 24) || 'cnhs'],
-    ['', 'Time1', '', 'Time2', '', 'OT', '', 'Department', '', 'Schedule(1-10 Shifts,Empty/0-Holiday)'],
-    ['Shift Number', 'In', 'Out', 'In', 'Out', 'In', 'Out', 'NO.', 'Department', ...DAYS]];
-  const rules = { 10: ['Rules'], 12: ['Late Allowance', 0], 13: ['Early Allowance', 0], 14: ['Repeated  Verification(Min)', 3], 15: ['Schedule(0-Department,1-Employee)', 0] };   // left block, rows 11..16
-  for (let i = 0; i < 16; i++) {
-    const sh = shifts[i] || [], sec = sections.find(s => s.dept_no === i + 1), left = rules[i];
-    const row = [i < 10 ? i + 1 : (left ? left[0] : ''), sh[0] || '', sh[1] || '', '', '', '', '', i < 10 ? '' : '', '', '', '', '', '', '', '', ''];
-    if (i >= 10) { row.fill('', 0); row[0] = left ? left[0] : ''; if (left && left.length > 1) row[6] = left[1]; }
-    else { row[0] = i + 1; row[1] = sh[0] || ''; row[2] = sh[1] || ''; }
-    row[7] = i + 1; row[8] = ascii(sec ? sec.name : '', 10) || (i === 15 ? '' : 'Not Set' + (i + 1));
-    const wk = deptWeek[i + 1] || Array(7).fill(sec ? 0 : 1);                       // departments nobody uses keep the terminal's default (shift 1)
-    for (let d = 0; d < 7; d++) row[9 + d] = wk[d] || (sec ? 0 : 1);
-    B.push(row);
+  List<File> _files(Directory d) {
+    try { return d.listSync().whereType<File>().toList(); } catch (_) { return []; }
   }
-  B.push(['Remark:', ...blank(15)],
-    ['1. Please modify the attendance information in the white area  strictly according to the format of attendance sheet;', ...blank(15)],
-    ['2. Please set a department name based on the actual situation of the company;', ...blank(15)],
-    ['3. The passwords of all sheets are listed on this worksheet->upload a password to protect the worksheet;', ...blank(15)]);
-  const wsB = XLSX.utils.aoa_to_sheet(B); trueBlanks(wsB, B.length, 16);
-  wsB['!merges'] = ['A1:P1', 'A2:C2', 'D2:P2', 'B3:C3', 'D3:E3', 'F3:G3', 'H3:I3', 'J3:P3', 'A15:G16', 'A17:F17', 'A18:F18', 'A19:F19', 'A20:F20', 'A21:P21', 'A22:P22', 'A23:P23', 'A24:P24'].map(r => XLSX.utils.decode_range(r));
-  wsB['!cols'] = [...Array(8).fill({ wch: 8.4 }), { wch: 20.7 }, ...Array(7).fill({ wch: 3.75 })];
+  bool _isTerminalFile(File f) { final n = p.basename(f.path); return logRe.hasMatch(n) || reportRe.hasMatch(n) || formRe.hasMatch(n) || datRe.hasMatch(n); }
 
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, wsA, 'Employee Form');
-  XLSX.utils.book_append_sheet(wb, wsB, 'Attendance Rules Form');
-  return { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'biff8', sheetStubs: true }), shifts };
+  /// Letters of removable drives (USB sticks). Asked from Windows only when the set of drive letters changed.
+  Future<void> _refreshRemovable() async {
+    final now = [for (var c = 68; c <= 90; c++) if (Directory('${String.fromCharCode(c)}:\\').existsSync()) String.fromCharCode(c)].join();
+    if (now == _letters) return;
+    _letters = now;
+    try {
+      final r = await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | ForEach-Object { \$_.DeviceID }"]).timeout(const Duration(seconds: 8));
+      _removable = {for (final l in const LineSplitter().convert('${r.stdout}')) if (RegExp(r'^[A-Za-z]:').hasMatch(l.trim())) l.trim()[0].toUpperCase()};
+    } catch (_) { _removable = {}; }
+  }
+
+  Directory? _findStick() {
+    Directory? firstRemovable;
+    for (var c = 68; c <= 90; c++) {                     // D: .. Z:
+      final l = String.fromCharCode(c), d = Directory('$l:\\');
+      try {
+        if (!d.existsSync()) continue;
+        if (_files(d).any(_isTerminalFile)) return d;    // a drive that already holds terminal files wins
+        if (firstRemovable == null && _removable.contains(l)) firstRemovable = d;
+      } catch (_) {}
+    }
+    return firstRemovable;                               // e.g. a new, empty USB stick
+  }
+  List<File> _logs(Directory d) => _files(d).where((f) => logRe.hasMatch(p.basename(f.path)) || reportRe.hasMatch(p.basename(f.path))).toList();
+  File? _form(Directory d) {
+    final fs = _files(d).where((f) => formRe.hasMatch(p.basename(f.path))).toList();
+    if (fs.isEmpty) return null;
+    final exact = fs.where((f) => p.basename(f.path).toLowerCase().replaceAll('_', ' ') == 'employee form.xls');
+    if (exact.isNotEmpty) return exact.first;
+    fs.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+    return fs.first;
+  }
+  String _sig(File f) => '${f.lastModifiedSync().millisecondsSinceEpoch}|${f.lengthSync()}';
+
+  Future<void> _tick() async {
+    if (_busy) return; _busy = true;
+    try {
+      await _refreshRemovable();
+      final d = _findStick();
+      if (d == null) {
+        if (state != UsbState.none) { state = UsbState.none; drive = null; _seen.clear(); message = 'Plug in the biometric USB'; notifyListeners(); }
+        return;
+      }
+      final fresh = state == UsbState.none;
+      drive = d.path;
+      if (fresh) { state = UsbState.connected; message = 'USB found on ${d.path}'; notifyListeners(); }
+      final newLogs = _logs(d).any((f) => _seen[f.path] != _sig(f));
+      if ((fresh || newLogs) && DateTime.now().isAfter(_retryAt)) { _busy = false; await syncNow(); return; }       // plugged in: always read the stick and write the student list
+      if (++_ticks % 5 == 0) { await _writeIfDirty(); }                        // every ~15 s: pick up changes whose live message was missed
+    } catch (e) { state = UsbState.error; message = errorText(e); notifyListeners(); } finally { _busy = false; }
+  }
+
+  Future<void> _writeIfDirty() async {
+    try {
+      final r = await Api.raw('/api/usb/state'); if (r.statusCode != 200) return;
+      final s = jsonDecode(r.body); if (s is Map && s['dirty'] == true) { await _writeForm(); }
+    } catch (_) {}
+  }
+
+  /// Full two-way sync: stick -> database, then database -> stick.
+  Future<void> syncNow() async {
+    final d = _findStick(); if (d == null) return;
+    state = UsbState.syncing; message = 'Syncing… please do not remove the USB'; detail = ''; notifyListeners();
+    try {
+      final notes = <String>[];
+      for (final f in _files(d).where((f) => datRe.hasMatch(p.basename(f.path)))) {   // 0) who has a fingerprint on the terminal (those IDs are never given to anybody else)
+        await _ingest({'dat': await f.readAsBytes()}, p.basename(f.path)); break;
+      }
+      final form = _form(d);
+      if (form != null) {                                // 1) who is already on the terminal -> matched to students by name
+        final r = await _ingest({'employee': await form.readAsBytes()}, p.basename(form.path));
+        final linked = r['linked'] ?? 0; if (linked > 0) notes.add('$linked terminal ${linked == 1 ? 'person' : 'people'} linked to students by name');
+        final detached = (r['detached'] as num?)?.toInt() ?? 0; if (detached > 0) notes.add('$detached student${detached == 1 ? '' : 's'} had a device ID that belongs to another person on the terminal → given a new ID');
+        final renamed = (r['renamed'] as num?)?.toInt() ?? 0; if (renamed > 0) notes.add('$renamed empty test ID${renamed == 1 ? '' : 's'} on the terminal will be renamed to the real student');
+      }
+      var files = 0, punches = 0, newPunches = 0;
+      for (final f in _logs(d)) {                        // 2) all log files; duplicates are ignored by the server
+        final r = await _ingest({(reportRe.hasMatch(p.basename(f.path)) ? 'report' : 'logs'): await f.readAsBytes()}, p.basename(f.path));
+        final a = r['attendance'] is Map ? r['attendance'] as Map : const {};
+        punches += (a['punches'] as num?)?.toInt() ?? 0; newPunches += (a['newPunches'] as num?)?.toInt() ?? 0;
+        _seen[f.path] = _sig(f); files++;
+      }
+      if (files > 0) notes.insert(0, '$newPunches new punch${newPunches == 1 ? '' : 'es'} read from $files log file${files == 1 ? '' : 's'}${newPunches > 0 ? ' · students and parents notified' : ''}');
+      final wrote = await _writeForm(throwOnError: true);   // 3) every student -> Employee Form.xls on the stick
+      if (wrote != null) { notes.add(wrote); }
+      state = UsbState.connected; lastSync = DateTime.now(); message = 'Synced ${d.path} · safe to remove the USB'; detail = notes.join('\n');
+    } catch (e) { state = UsbState.error; message = 'Sync failed: ${errorText(e)}'; _retryAt = DateTime.now().add(const Duration(seconds: 30)); }
+    notifyListeners();
+  }
+
+  Future<Map<String, dynamic>> _ingest(Map<String, List<int>> files, String name) async {
+    final res = await http.Response.fromStream(await Api.upload('/api/usb/ingest', files));
+    dynamic body; try { body = jsonDecode(res.body); } catch (_) { body = null; }
+    if (res.statusCode >= 400) throw ApiException('Upload of $name failed: ${(body is Map ? body['error'] : null) ?? 'server error ${res.statusCode}'}', res.statusCode);
+    return body is Map ? Map<String, dynamic>.from(body) : <String, dynamic>{};
+  }
+
+  /// Ask Windows to write everything cached to the stick (best effort: needs no admin on most PCs; ignored when refused).
+  Future<void> _flushDrive(Directory d) async {
+    try { await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', 'Write-VolumeCache -DriveLetter ${d.path[0]}']).timeout(const Duration(seconds: 15)); } catch (_) {}
+  }
+
+  /// Rewrite the student list on the stick. Returns a short description of what was written (null when there is no stick).
+  Future<String?> _writeForm({bool throwOnError = false}) async {
+    if (_writing) return null; _writing = true;
+    try {
+      final d = _findStick(); if (d == null) return null;     // not plugged in: stays "dirty", written on next plug-in
+      final r = await Api.raw('/api/usb/employee-form');
+      if (r.statusCode != 200) {
+        String why = 'server error ${r.statusCode}'; try { final b = jsonDecode(r.body); if (b is Map && b['error'] != null) { why = '${b['error']}'; } } catch (_) {}
+        throw ApiException('Could not build the student list: $why', r.statusCode);
+      }
+      final existing = _form(d);
+      final target = p.join(d.path, defaultFormName);        // the terminal only takes exactly "Employee Form.xls" (with a space), whatever the stick held before
+      if (existing != null) {                                 // keep what the terminal gave us, unless it is exactly what we wrote last time
+        try {
+          final cur = await existing.readAsBytes();
+          if (!_sameBytes(cur, _lastWritten)) {
+            final t = DateTime.now(), st = '${t.year}${t.month.toString().padLeft(2, '0')}${t.day.toString().padLeft(2, '0')}-${t.hour.toString().padLeft(2, '0')}${t.minute.toString().padLeft(2, '0')}';
+            await existing.copy('${target.replaceAll(RegExp(r'\.xls$', caseSensitive: false), '')} terminal-$st.xls.bak');
+          }
+        } catch (_) {}
+      }
+      try { await File(target).writeAsBytes(r.bodyBytes, flush: true); }
+      on FileSystemException catch (e) { throw ApiException('Could not write ${p.basename(target)} to ${d.path} (${e.osError?.message ?? e.message}). Is the stick locked or full?'); }
+      _lastWritten = r.bodyBytes;
+      final back = await File(target).readAsBytes();      // read it back: the stick must hold exactly what we wrote
+      if (back.length != r.bodyBytes.length || back.length < 1000) { throw ApiException('The file on the stick looks incomplete. Try again.'); }
+      await _flushDrive(d);                                // push Windows' write cache to the stick so it can be pulled out safely
+      await Api.post('/api/usb/written', {'version': int.tryParse(r.headers['x-sync-version'] ?? '0') ?? 0});
+      final students = r.headers['x-students'] ?? '?', people = r.headers['x-people'] ?? '?', assigned = int.tryParse(r.headers['x-assigned'] ?? '0') ?? 0;
+      lastSync = DateTime.now();
+      final msg = '$students student${students == '1' ? '' : 's'} written to ${p.basename(target)} (${people == students ? 'all' : '$people people incl. others already on the terminal'})${assigned > 0 ? ' · $assigned new device ID${assigned == 1 ? '' : 's'} given' : ''}';
+      final dup = int.tryParse(r.headers['x-duplicates'] ?? '0') ?? 0;
+      final warn = dup > 0 ? '\n⚠ $dup student name${dup == 1 ? '' : 's'} exist twice in the app (${Uri.decodeComponent(r.headers['x-duplicate-names'] ?? '')}) - each has its own device ID. Remove the extra one.' : '';
+      detail = detail.isEmpty ? '$msg$warn' : '$detail\n$msg$warn';
+      if (state != UsbState.syncing) { message = 'Student list updated on ${d.path} · safe to remove the USB'; }
+      notifyListeners();
+      return msg;
+    } catch (e) {
+      if (throwOnError) { rethrow; }
+      state = UsbState.error; message = 'Could not update the USB: ${errorText(e)}'; notifyListeners(); return null;
+    } finally { _writing = false; }
+  }
 }
-module.exports = { buildEmployeeForm };
