@@ -22,10 +22,11 @@ async function punchedIds(sb, ids) {
 }
 
 async function autoLinkByName(sb) {
-  const [{ data: devs }, { data: stu }] = await Promise.all([
-    sb.from('device_people').select('biometric_id,name,ignored'),
+  const [{ data: all }, { data: stu }] = await Promise.all([
+    sb.from('device_people').select('biometric_id,name,ignored,on_device'),
     sb.from('students').select('id,first_name,middle_name,last_name,section_id,biometric_id').eq('status', 'enrolled')]);
-  if (!devs?.length || !stu?.length) return { linked: 0 };
+  const devs = (all || []).filter(d => d.on_device !== false);              // people that are not on the terminal any more cannot be linked to
+  if (!devs.length || !stu?.length) return { linked: 0 };
   const deviceIds = new Set(devs.map(d => d.biometric_id));
   const used = new Set(stu.filter(s => s.biometric_id).map(s => s.biometric_id));
   // students that may be linked: no device ID yet, or an ID that the terminal has never seen and that has no punches (assigned by the app, unconfirmed)
@@ -94,9 +95,61 @@ async function ensureDepts(sb) {
   return n;
 }
 
+// ---- terminal = truth ------------------------------------------------------------------------------------------------
+// Pure planning step (no database), so it can be tested with the real files.
+//  students: [{id,first_name,last_name,biometric_id}]   dev: [{biometric_id,name,has_fingerprint,on_device}]   punched: Set of device IDs with punches
+// A student whose device ID is held on the terminal by somebody ELSE is a conflict:
+//   - the terminal person has a fingerprint (or we cannot tell), or the student already has punches under that ID -> the ID is not ours: detach the student
+//     (a new, free ID is given afterwards; name matching still links a student to the right terminal person)
+//   - the terminal person is a known empty placeholder (no fingerprint, e.g. "a", "b") -> the student may take the ID, the terminal gets renamed
+const sameName = (a, b) => key(a) === key(b) || norm(a) === norm(b) || (norm(a).length >= 22 && norm(b).startsWith(norm(a)));   // terminal cuts names at 24 chars
+function planReconcile({ students, dev, punched = new Set() }) {
+  const devMap = new Map(dev.filter(d => d.on_device !== false).map(d => [d.biometric_id, d]));
+  const detach = [], overwrite = [], keepTerminalName = [];
+  for (const s of students) {
+    if (!s.biometric_id) continue;
+    const d = devMap.get(s.biometric_id); if (!d) continue;
+    const mine = cleanName(`${s.first_name} ${s.last_name}`);
+    if (sameName(d.name || '', mine) || sameName(d.name || '', `${s.first_name} ${s.middle_name || ''} ${s.last_name}`)) continue;
+    if (d.has_fingerprint === false && !punched.has(s.biometric_id)) overwrite.push({ student: s.id, id: s.biometric_id, from: d.name });
+    else if (punched.has(s.biometric_id) && d.has_fingerprint !== false) keepTerminalName.push({ student: s.id, id: s.biometric_id, name: d.name });
+    else detach.push({ student: s.id, id: s.biometric_id, terminalName: d.name });
+  }
+  return { detach, overwrite, keepTerminalName };
+}
+// Same-name students are separate people to the terminal (two IDs, two fingerprints). Reported so a teacher can merge / unenrol the extra one.
+function findDuplicates(students) {
+  const g = new Map();
+  for (const s of students) { const k = key(`${s.first_name} ${s.last_name}`); if (!g.has(k)) g.set(k, []); g.get(k).push(s); }
+  return [...g.values()].filter(a => a.length > 1);
+}
+// What still differs between app and terminal (empty lists = identical)
+function compare({ students, dev }) {
+  const devMap = new Map(dev.filter(d => d.on_device !== false).map(d => [d.biometric_id, d]));
+  const mine = new Set(students.filter(s => s.biometric_id).map(s => s.biometric_id));
+  const notOnTerminal = students.filter(s => s.biometric_id && !devMap.has(s.biometric_id));
+  const nameDiffers = students.filter(s => { const d = devMap.get(s.biometric_id); return d && !sameName(d.name || '', cleanName(`${s.first_name} ${s.last_name}`)); });
+  const terminalOnly = [...devMap.values()].filter(d => !mine.has(d.biometric_id) && !d.ignored);
+  return { notOnTerminal, nameDiffers, terminalOnly };
+}
+
+async function reconcile(sb) {
+  const [{ data: dev }, { data: stu }] = await Promise.all([
+    sb.from('device_people').select('biometric_id,name,has_fingerprint,on_device,ignored'),
+    sb.from('students').select('id,first_name,middle_name,last_name,biometric_id').eq('status', 'enrolled').not('biometric_id', 'is', null)]);
+  if (!dev?.length || !stu?.length) return { detached: 0, renamed: 0, protectedIds: [] };
+  const devIds = new Set(dev.map(d => d.biometric_id));
+  const punched = await punchedIds(sb, stu.map(s => s.biometric_id).filter(id => devIds.has(id)));
+  const plan = planReconcile({ students: stu, dev, punched });
+  let detached = 0;
+  for (const x of plan.detach) { const { error } = await sb.from('students').update({ biometric_id: null }).eq('id', x.student).eq('biometric_id', x.id); if (!error) detached++; }
+  return { detached, renamed: plan.overwrite.length, protectedIds: plan.keepTerminalName.map(x => x.id) };
+}
+
 async function prepare(sb) {
   await ensureDepts(sb);
-  const a = await autoLinkByName(sb), b = await ensureBioIds(sb);
-  return { linked: a.linked, assigned: b.assigned };
+  const r = await reconcile(sb);                                            // 1) terminal is the truth for IDs that hold a fingerprint
+  const a = await autoLinkByName(sb), b = await ensureBioIds(sb);           // 2) match by name, 3) give every other student a free ID
+  return { linked: a.linked, assigned: b.assigned, detached: r.detached, renamed: r.renamed, protectedIds: r.protectedIds };
 }
-module.exports = { autoLinkByName, ensureBioIds, prepare, cleanName, norm };
+module.exports = { autoLinkByName, ensureBioIds, prepare, reconcile, planReconcile, findDuplicates, compare, cleanName, norm };

@@ -51,6 +51,25 @@ function parseEmployeeForm(buf) {
   return people;
 }
 
+// 001_UserInfo.dat (terminal's own user database): 4-byte header "TUR4", then records of  id(u32) + name(24 bytes) + ...
+// A record is 96 bytes without a fingerprint and 906 bytes with one, so the size tells which people have a fingerprint enrolled.
+// Those people must never be renamed / re-used for somebody else: the fingerprint belongs to the ID.
+function parseUserInfo(buf) {
+  const out = [], n = buf.length; let off = 4;
+  const nameAt = o => { const raw = buf.subarray(o + 4, o + 28); const z = raw.indexOf(0); const t = raw.subarray(0, z < 0 ? raw.length : z).toString('latin1');
+    return /^[\x20-\x7e]+$/.test(t) ? t : null; };
+  const looksLikeRecord = (o, after) => o + 28 <= n && buf.readUInt32LE(o) > after && buf.readUInt32LE(o) < 100000 && nameAt(o) !== null;
+  while (off + 28 <= n) {
+    const id = buf.readUInt32LE(off), name = nameAt(off); if (!(id >= 1) || name === null) break;
+    let size = 0;
+    for (const sz of [96, 906]) { if (off + sz === n || looksLikeRecord(off + sz, id)) { size = sz; break; } }
+    if (!size && n - off > 96) size = n - off;                              // last record: may carry trailing bytes
+    if (!size) break;
+    out.push({ biometric_id: id, name: name.trim(), has_fingerprint: size > 96 }); off += size;
+  }
+  return out;
+}
+
 const mins = t => { const [h, m] = t.split(':'); return +h * 60 + +m; };
 // The terminal has no IN/OUT flag: first punch = IN. Last punch counts as OUT only if it is 30+ min later,
 // so a double-tap right after arriving is not reported as "left school".
@@ -63,4 +82,4 @@ function dailyFromPunches(punches) {
   for (const p of punches) { const k = p.biometric_id + '|' + p.date; if (!map.has(k)) map.set(k, { biometric_id: p.biometric_id, date: p.date, times: [] }); map.get(k).times.push(p.time); }
   return [...map.values()].map(d => ({ biometric_id: d.biometric_id, date: d.date, ...summarizeTimes(d.times) }));
 }
-module.exports = { parseAllReport, parseLogs, parseEmployeeForm, dailyFromPunches, summarizeTimes };
+module.exports = { parseAllReport, parseLogs, parseEmployeeForm, parseUserInfo, dailyFromPunches, summarizeTimes };
